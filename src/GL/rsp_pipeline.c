@@ -334,7 +334,7 @@ static void gl_asm_vtx_loader(const gl_array_t *arrays)
 {
     extern uint8_t rsp_gl_pipeline_text_start[];
 
-    rspq_write_t w = rspq_write_begin(glp_overlay_id, GLP_CMD_SET_VTX_LOADER, 3 + VTX_LOADER_MAX_COMMANDS);
+    rspq_write_t w = rspq_write_begin(glp_overlay_id, GLP_CMD_SET_VTX_LOADER, 4 + VTX_LOADER_MAX_COMMANDS);
     rspq_write_arg(&w, PhysicalAddr(rsp_gl_pipeline_text_start) - 0x1000);
 
     uint32_t pointer = PhysicalAddr(w.pointer);
@@ -356,6 +356,7 @@ static void gl_asm_vtx_loader(const gl_array_t *arrays)
     const uint32_t current_mtx_index_offset = offsetof(gl_server_state_t, mtx_index) - offsetof(gl_server_state_t, color);
 
     uint32_t cmd_offset = 0;
+    uint32_t written = 0;   // loader instructions emitted (padded to the max below)
 
     for (uint32_t i = 0; i < ATTRIB_NORMAL; i++)
     {
@@ -363,31 +364,31 @@ static void gl_asm_vtx_loader(const gl_array_t *arrays)
         const gl_array_t *array = &arrays[i];
 
         if (!array->enabled) {
-            rspq_write_arg(&w, rsp_asm_lwc2(VLOAD_DOUBLE, dst_vreg, 0, i-1, current_reg));
+            written++, rspq_write_arg(&w, rsp_asm_lwc2(VLOAD_DOUBLE, dst_vreg, 0, i-1, current_reg));
         } else {
             uint32_t cmd_size = array->size * 2;
             uint32_t alignment = next_pow2(cmd_size);
             if (cmd_offset & (alignment-1)) {
-                rspq_write_arg(&w, rsp_asm_addi(cmd_ptr_reg, cmd_ptr_reg, cmd_offset));
+                written++, rspq_write_arg(&w, rsp_asm_addi(cmd_ptr_reg, cmd_ptr_reg, cmd_offset));
                 cmd_offset = 0;
             }
 
             switch (array->size)
             {
             case 1:
-                rspq_write_arg(&w, rsp_asm_lwc2(VLOAD_DOUBLE, dst_vreg, 0, (i*8)>>3, default_reg));
-                rspq_write_arg(&w, rsp_asm_lwc2(VLOAD_HALF, dst_vreg, 0, cmd_offset>>1, cmd_ptr_reg));
+                written++, rspq_write_arg(&w, rsp_asm_lwc2(VLOAD_DOUBLE, dst_vreg, 0, (i*8)>>3, default_reg));
+                written++, rspq_write_arg(&w, rsp_asm_lwc2(VLOAD_HALF, dst_vreg, 0, cmd_offset>>1, cmd_ptr_reg));
                 break;
             case 2:
-                rspq_write_arg(&w, rsp_asm_lwc2(VLOAD_LONG, dst_vreg, 0, cmd_offset>>2, cmd_ptr_reg));
-                rspq_write_arg(&w, rsp_asm_lwc2(VLOAD_LONG, dst_vreg, 4, ((i*8)>>2) + 1, default_reg));
+                written++, rspq_write_arg(&w, rsp_asm_lwc2(VLOAD_LONG, dst_vreg, 0, cmd_offset>>2, cmd_ptr_reg));
+                written++, rspq_write_arg(&w, rsp_asm_lwc2(VLOAD_LONG, dst_vreg, 4, ((i*8)>>2) + 1, default_reg));
                 break;
             case 3:
-                rspq_write_arg(&w, rsp_asm_lwc2(VLOAD_DOUBLE, dst_vreg, 0, cmd_offset>>3, cmd_ptr_reg));
-                rspq_write_arg(&w, rsp_asm_lwc2(VLOAD_HALF, dst_vreg, 6, ((i*8)>>1) + 3, default_reg));
+                written++, rspq_write_arg(&w, rsp_asm_lwc2(VLOAD_DOUBLE, dst_vreg, 0, cmd_offset>>3, cmd_ptr_reg));
+                written++, rspq_write_arg(&w, rsp_asm_lwc2(VLOAD_HALF, dst_vreg, 6, ((i*8)>>1) + 3, default_reg));
                 break;
             case 4:
-                rspq_write_arg(&w, rsp_asm_lwc2(VLOAD_DOUBLE, dst_vreg, 0, cmd_offset>>3, cmd_ptr_reg));
+                written++, rspq_write_arg(&w, rsp_asm_lwc2(VLOAD_DOUBLE, dst_vreg, 0, cmd_offset>>3, cmd_ptr_reg));
                 break;
             }
 
@@ -398,17 +399,26 @@ static void gl_asm_vtx_loader(const gl_array_t *arrays)
     // TODO: optimize for when both normal and matrix index com from the same source (They fit into a single word)
 
     if (!arrays[ATTRIB_NORMAL].enabled) {
-        rspq_write_arg(&w, rsp_asm_lw(norm_reg, current_normal_offset, current_reg));
+        written++, rspq_write_arg(&w, rsp_asm_lw(norm_reg, current_normal_offset, current_reg));
     } else {
-        rspq_write_arg(&w, rsp_asm_lw(norm_reg, cmd_offset, cmd_ptr_reg));
+        written++, rspq_write_arg(&w, rsp_asm_lw(norm_reg, cmd_offset, cmd_ptr_reg));
         cmd_offset += 3;
     }
 
     if (!arrays[ATTRIB_MTX_INDEX].enabled) {
-        rspq_write_arg(&w, rsp_asm_lbu(mtx_index_reg, current_mtx_index_offset, current_reg));
+        written++, rspq_write_arg(&w, rsp_asm_lbu(mtx_index_reg, current_mtx_index_offset, current_reg));
     } else {
-        rspq_write_arg(&w, rsp_asm_lbu(mtx_index_reg, cmd_offset, cmd_ptr_reg));
+        written++, rspq_write_arg(&w, rsp_asm_lbu(mtx_index_reg, cmd_offset, cmd_ptr_reg));
     }
+
+    // The RSP copies the loader into IMEM with a DMA of VTX_LOADER_MAX_SIZE
+    // (44) bytes, which the hardware rounds up to 48: one word more than the
+    // loader. That extra word lands in the alignment slot right after
+    // gl_vtx_loader, and the RSP executes it. So every slot, used or not, plus
+    // that extra one, must hold a NOP: inside a block (display list) the
+    // command buffer is not cleared, and stale memory there (a BREAK, or any
+    // other word) stops or derails the RSP depending on what was there before.
+    while (written < VTX_LOADER_MAX_COMMANDS + 1) { rspq_write_arg(&w, 0); written++; }
 
     rspq_write_end(&w);
 }
