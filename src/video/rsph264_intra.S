@@ -3,6 +3,7 @@
 #
 # Authors: Giovanni Bajo <giovannibajo@gmail.com>
 ############################################################
+#define RSPQ_NO_SYNC_FULL_GUARD
 #include <rsp_queue.inc>
 
     .data

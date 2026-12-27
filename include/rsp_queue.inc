@@ -819,6 +819,17 @@ RSPQCmd_RdpSetBuffer:
 
     move ra2, ra
 
+#ifndef RSPQ_NO_SYNC_FULL_GUARD     /* for an overlay with a full IMEM that never runs next to rdpq */
+    # SYNC_FULL_GUARD: if there is a SYNC_FULL ongoing, first wait until the CPU
+    # has handled its interrupt (SP_STATUS_SIG_RDPSYNCFULL, which is DP_STATUS_BUSY
+    # shifted by two). DP_STATUS_BUSY alone was not enough on a PAL console: with
+    # audio on the RSP, the new buffer could be scheduled before SYNC_FULL was
+    # over, and the RDP stopped with its clock off (DP_STATUS 0x740).
+    lbu t2, %lo(RDPQ_SYNCFULL_ONGOING)
+    jal SpStatusWait
+    sll t2, 2
+#endif
+
     # Wait for RDP DMA FIFO. Normally, we would just wait for the status to be
     # "not full" (DP_STATUS_END_VALID=0) because otherwise we cannot schedule
     # the new buffer (as another one is pending already). However, there are
